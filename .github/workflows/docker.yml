@@ -1,0 +1,96 @@
+name: Build, test and publish image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/gitjoachim/kids-health
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      # Build for the DS224+ (Intel, linux/amd64) and load it locally for the smoke test.
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: kids-health:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test the container
+        run: |
+          set -euo pipefail
+          docker run -d --name kh -p 8090:8090 kids-health:test
+          for i in $(seq 1 30); do curl -fs localhost:8090/healthz && break; sleep 1; done
+          echo
+          curl -fs localhost:8090/api/status -o status.json && cat status.json && echo
+          grep -q '"setup_needed":true' status.json
+          curl -fs localhost:8090/ | grep -q 'Kids Health Log'
+          curl -fs -o /dev/null localhost:8090/static/app.js
+          curl -fs -o /dev/null localhost:8090/static/fonts/atkinson-hyperlegible-next-latin-400-normal.woff2
+          J='Content-Type: application/json'
+          curl -fs -c jar -H "$J" -d '{"pin":"2468"}' localhost:8090/api/setup
+          curl -fs -b jar -H "$J" -d '{"name":"Test kid","color":"#257DE0"}' localhost:8090/api/kids
+          TID=$(curl -fs -b jar localhost:8090/api/bootstrap \
+            | python3 -c "import sys,json; print([t['id'] for t in json.load(sys.stdin)['trackers'] if t['key']=='temperature'][0])")
+          NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          EARLIER=$(date -u -d '-2 hours' +%Y-%m-%dT%H:%M:%SZ)
+          curl -fs -b jar -H "$J" -d "{\"kid_id\":1,\"tracker_id\":$TID,\"ts\":\"$EARLIER\",\"data\":{\"temp\":\"38,4\"}}" localhost:8090/api/entries
+          curl -fs -b jar -H "$J" -d "{\"kid_id\":1,\"tracker_id\":$TID,\"ts\":\"$NOW\",\"data\":{\"temp\":37.6}}" localhost:8090/api/entries
+          echo
+          curl -fs -b jar "localhost:8090/api/export.csv?kid_id=1" -o export.csv && cat export.csv
+          grep -q '38,4' export.csv
+          curl -fs -b jar "localhost:8090/api/export.pdf?kid_id=1" -o report.pdf
+          test "$(head -c 4 report.pdf)" = "%PDF"
+          echo "PDF size: $(stat -c%s report.pdf) bytes"
+          # The PDF must use the bundled DejaVu font (installed via apt in the Dockerfile).
+          docker exec kh python -c "import app.pdf as p; print('PDF font:', p.FONT); assert p.FONT == 'DejaVu'"
+          # Data must land in the /data volume.
+          docker exec kh ls -la /data
+          docker exec kh test -f /data/kids-health.db
+          docker logs kh
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=sha,format=short
+
+      - name: Publish image
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha

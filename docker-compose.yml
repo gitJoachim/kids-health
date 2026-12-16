@@ -1,0 +1,15 @@
+services:
+  kids-health:
+    # Ready-made image, built and tested automatically by GitHub on every change.
+    # To build it yourself on the NAS instead, replace the next line with:  build: .
+    image: ghcr.io/gitjoachim/kids-health:latest
+    container_name: kids-health
+    ports:
+      - "8090:8090"          # change the left number if 8090 is taken on your NAS
+    volumes:
+      - ./data:/data         # the database lives here (kids-health.db)
+    environment:
+      - TZ=Europe/Berlin
+      - APP_TZ=Europe/Berlin
+      # - RESET_PIN=true     # forgot the PIN? uncomment, restart, set a new PIN, then comment out again
+    restart: unless-stopped
