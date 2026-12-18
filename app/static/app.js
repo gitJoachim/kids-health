@@ -1315,8 +1315,21 @@ const actions = {
   },
   'change-pin'() { openPinChange(); },
   async logout() {
-    await api('POST', '/api/logout').catch(() => {});
-    renderLock();
+    // Hide the record immediately. Only confirm logout after the response arrives.
+    locked = true;
+    ++viewRequest;
+    ++opening;
+    closeSheet();
+    $('#app').innerHTML = '<div class="lock"><div class="lock-card" role="status">Locking…</div></div>';
+    try {
+      await api('POST', '/api/logout');
+      renderLock();
+    } catch {
+      $('#app').innerHTML = `<div class="lock"><div class="lock-card">
+        <h1>Lock unconfirmed</h1>
+        <p role="alert">Your session may still be open. Reconnect to the NAS and try again.</p>
+        <button class="btn primary" data-action="logout">Retry lock</button></div></div>`;
+    }
   },
 };
 

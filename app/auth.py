@@ -1,6 +1,7 @@
 """Shared-PIN login with a signed, long-lived cookie."""
 import hashlib
 import hmac
+import os
 import secrets
 import threading
 import time
@@ -8,7 +9,10 @@ import time
 from . import db
 
 COOKIE_NAME = "kh_session"
-COOKIE_MAX_AGE = 400 * 24 * 3600  # stay logged in on the phones
+SESSION_DAYS = int(os.getenv("SESSION_DAYS", "30"))
+if not 1 <= SESSION_DAYS <= 400:
+    raise ValueError("SESSION_DAYS must be between 1 and 400")
+COOKIE_MAX_AGE = SESSION_DAYS * 24 * 3600
 
 _lock = threading.Lock()
 _failures = {"count": 0, "until": 0.0}

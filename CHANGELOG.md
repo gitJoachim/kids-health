@@ -1,5 +1,19 @@
 # Kids Health Log changes
 
+## 1.1.1 · 18 December 2026
+
+- Sign-ins now last 30 days by default. Existing sessions older than the
+  configured limit will need the PIN again. Set `SESSION_DAYS` to 1–400 days.
+- HTTPS sessions use Secure cookies. For a trusted HTTPS reverse proxy that
+  forwards HTTP to the app, see the [configuration notes](README.md#session-settings).
+- The browser receives explicit no-store instructions for app HTML, API data
+  and reports. The app restricts scripts to its own origin, blocks framing
+  and sends no-referrer and nosniff headers.
+- Locking hides records immediately. If the NAS cannot confirm sign-out,
+  the app offers a retry. Treat the session as open until it succeeds.
+- Added privacy regression tests. The shared PIN and database format stay
+  the same. Back up the data folder before upgrading and reload both phones.
+
 ## 1.1.0 · 18 December 2026
 
 ### Using the log on two phones

@@ -16,7 +16,7 @@ your Synology NAS, stores everything in one SQLite file, and needs no internet.
 - Metric units, 24-hour time, DD.MM.YYYY dates, and both `38,5` and `38.5` work.
 - Dark mode follows your phone.
 
-See the [change notes](CHANGELOG.md) for what changed in version 1.1.0.
+See the [change notes](CHANGELOG.md) for what changed in version 1.1.1.
 
 ## Install on the Synology (Container Manager)
 
@@ -78,6 +78,20 @@ Copy the whole repository to `docker/kids-health`, change `image: …` in
   Don't forward port 8090 on your router. If you ever want HTTPS, put it behind
   DSM's reverse proxy (Control Panel → Login Portal → Advanced → Reverse Proxy).
 
+## Session settings
+
+Sign-ins expire 30 days after login. Set `SESSION_DAYS` under the service’s
+environment to change this (1–400 days). The limit also applies to existing
+sessions. Changing the PIN signs out the other phones.
+
+For an HTTPS reverse proxy that connects to the app over HTTP, set
+`COOKIE_SECURE=true` after confirming both phones can use the HTTPS address.
+Restrict direct access to the HTTP port. This flag does not enable TLS.
+Leave it unset for direct HTTP on a private network.
+
+If locking fails, keep the phone with you and retry when the NAS is reachable.
+Downloaded files stay on the device even after you lock the app.
+
 ## About the medicine reminders
 
 The gap and "max per 24 h" warnings only use the numbers you type into each medicine.
@@ -124,4 +138,5 @@ starts its own server on loopback and takes about 35 seconds.
 python -m pip install playwright
 python -m playwright install chromium
 python tests/browser_smoke.py
+python tests/browser_lock.py
 ```

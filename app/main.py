@@ -14,10 +14,28 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, db, fmt
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 
 app = FastAPI(title="Kids Health Log", docs_url=None, redoc_url=None, openapi_url=None)
+
+@app.middleware("http")
+async def privacy_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    if request.url.path == "/" or request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    if response.headers.get("content-type", "").startswith("text/html"):
+        # The current UI uses style attributes for colours and chart dimensions.
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; object-src 'none'; base-uri 'none'; "
+            "frame-ancestors 'none'; form-action 'self'"
+        )
+        response.headers["X-Frame-Options"] = "DENY"
+    return response
+
 
 # Validated categorical order: the first two (usual case) are blue + orange, distinct for colour-blind eyes too.
 KID_COLORS = ["#257DE0", "#F47230", "#00B894", "#F2A600", "#EE7FAC", "#008A17", "#6A4CE2", "#EC4647"]
@@ -261,10 +279,15 @@ def status(request: Request, conn=Depends(get_conn)):
     }
 
 
-def _set_cookie(response: Response, conn):
+def _secure_cookie(request: Request) -> bool:
+    # Explicit opt-in for a TLS terminator that presents HTTP to the app.
+    return request.url.scheme == "https" or os.getenv("COOKIE_SECURE", "").lower() in ("1", "true", "yes")
+
+
+def _set_cookie(request: Request, response: Response, conn):
     response.set_cookie(
         auth.COOKIE_NAME, auth.make_token(conn), max_age=auth.COOKIE_MAX_AGE,
-        httponly=True, samesite="lax", path="/",
+        secure=_secure_cookie(request), httponly=True, samesite="lax", path="/",
     )
 
 
@@ -277,7 +300,7 @@ async def setup(request: Request, response: Response, conn=Depends(get_conn)):
     if not auth.valid_pin_format(pin):
         bad("The PIN must be 4–12 digits")
     auth.set_pin(conn, pin)
-    _set_cookie(response, conn)
+    _set_cookie(request, response, conn)
     return {"ok": True}
 
 
@@ -291,13 +314,14 @@ async def login(request: Request, response: Response, conn=Depends(get_conn)):
         auth.register_failure()
         bad("Wrong PIN", 401)
     auth.register_success()
-    _set_cookie(response, conn)
+    _set_cookie(request, response, conn)
     return {"ok": True}
 
 
 @app.post("/api/logout")
-def logout(response: Response):
-    response.delete_cookie(auth.COOKIE_NAME, path="/")
+def logout(request: Request, response: Response):
+    response.delete_cookie(auth.COOKIE_NAME, path="/", secure=_secure_cookie(request),
+                           httponly=True, samesite="lax")
     return {"ok": True}
 
 
@@ -309,7 +333,7 @@ async def change_pin(request: Request, response: Response, conn=Depends(require_
     if not auth.valid_pin_format(data.get("new")):
         bad("The new PIN must be 4–12 digits")
     auth.set_pin(conn, data["new"])
-    _set_cookie(response, conn)
+    _set_cookie(request, response, conn)
     return {"ok": True}
 
 
@@ -711,7 +735,7 @@ with open(os.path.join(STATIC_DIR, "index.html"), encoding="utf-8") as fh:
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return HTMLResponse(INDEX_HTML, headers={"Cache-Control": "no-cache"})
+    return HTMLResponse(INDEX_HTML)
 
 
 @app.get("/healthz")
