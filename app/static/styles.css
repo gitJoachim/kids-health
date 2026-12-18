@@ -408,3 +408,18 @@ button { cursor: pointer; }
 @media (min-width: 600px) {
   .view { padding-left: 20px; padding-right: 20px; }
 }
+
+.sync-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums;
+}
+.sync-bar.failed { background: var(--warn-bg); color: var(--warn-ink); padding: 0 10px; border-radius: 12px; }
+.sync-bar .link-btn { white-space: nowrap; min-height: 44px; }
+#dose-hint { font-variant-numeric: tabular-nums; }
+.amount-unknown { margin-top: 10px; font-size: 15px; }
+.stepper :disabled, .field select:disabled { opacity: .6; }
+#time-fold { margin-top: 10px; }
+.medicine-form .field { margin-top: 12px; }
+.medicine-form .actions { margin-top: 16px; }
+.medicine-form .field textarea { min-height: 60px; }
+.medicine-form .notice { margin-top: 8px; padding: 9px 12px; }

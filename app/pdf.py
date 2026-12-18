@@ -2,6 +2,7 @@
 import io
 import math
 import os
+import re
 from collections import OrderedDict, defaultdict
 from datetime import datetime
 
@@ -23,6 +24,10 @@ if os.path.exists(_DEJAVU + "DejaVuSans.ttf"):
     pdfmetrics.registerFont(TTFont("DejaVu-Bold", _DEJAVU + "DejaVuSans-Bold.ttf"))
     FONT, FONT_BOLD = "DejaVu", "DejaVu-Bold"
 
+_DEVANAGARI = "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf"
+if os.path.exists(_DEVANAGARI):
+    pdfmetrics.registerFont(TTFont("Devanagari", _DEVANAGARI))
+
 INK = colors.HexColor("#1F2328")
 MUTED = colors.HexColor("#6B7280")
 RULE = colors.HexColor("#E5E7EB")
@@ -30,7 +35,7 @@ ACCENT = colors.HexColor("#2F6FDB")
 REF = colors.HexColor("#D9534F")
 
 STYLES = {
-    "title": ParagraphStyle("title", fontName=FONT_BOLD, fontSize=18, leading=22, textColor=INK),
+    "title": ParagraphStyle("title", shaping=True, fontName=FONT_BOLD, fontSize=18, leading=22, textColor=INK),
     "sub": ParagraphStyle("sub", fontName=FONT, fontSize=9.5, leading=13, textColor=MUTED),
     "h2": ParagraphStyle("h2", fontName=FONT_BOLD, fontSize=12, leading=16, textColor=INK,
                          spaceBefore=10, spaceAfter=4),
@@ -42,6 +47,13 @@ STYLES = {
 
 def _esc(text: str) -> str:
     return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _name(text):
+    escaped = _esc(text)
+    if os.path.exists(_DEVANAGARI):
+        return re.sub(r"[\u0900-\u097f\u200c\u200d]+", r'<font name="Devanagari">\g<0></font>', escaped)
+    return escaped
 
 
 def _nice_step(span, target):
@@ -117,7 +129,7 @@ def build_report(kid, trackers, meds, entries, start=None, end=None) -> bytes:
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm,
                             topMargin=16 * mm, bottomMargin=16 * mm,
                             title=f"Health log – {kid['name']}", author="Kids Health Log")
-    story = [Paragraph(f"Health log – {_esc(kid['name'])}", STYLES["title"])]
+    story = [Paragraph(f"Health log – {_name(kid['name'])}", STYLES["title"])]
 
     if entries:
         first, last = fmt.local(entries[0]["ts"]), fmt.local(entries[-1]["ts"])
@@ -159,22 +171,28 @@ def build_report(kid, trackers, meds, entries, start=None, end=None) -> bytes:
             story.append(Spacer(1, 4))
 
     # Medicine summary
-    med_counts = defaultdict(lambda: {"count": 0, "total": 0.0, "last": None})
+    med_counts = defaultdict(lambda: {"count": 0, "total": 0.0, "missing": 0, "last": None})
     for e in entries:
         if med_tracker and e["tracker_id"] == med_tracker["id"]:
             m = med_counts[e["data"].get("medicine")]
             m["count"] += 1
-            m["total"] += float(e["data"].get("dose") or 0)
+            if e["data"].get("dose") is None:
+                m["missing"] += 1
+            else:
+                m["total"] += e["data"]["dose"]
             m["last"] = fmt.local(e["ts"])
     if med_counts:
         rows = [["Medicine", "Doses", "Total", "Last given"]]
         for mid, m in med_counts.items():
             med = meds.get(mid)
             unit = med["unit"] if med else ""
+            total = f"{fmt.fmt_num(m['total'])} {unit}".strip()
+            if m["missing"]:
+                total = f"Incomplete ({m['missing']} unknown)"
             rows.append([
                 Paragraph(_esc(med["name"] if med else "Unknown"), STYLES["cell"]),
                 str(m["count"]),
-                f"{fmt.fmt_num(m['total'])} {unit}".strip() if m["total"] else "",
+                Paragraph(_esc(total), STYLES["cell"]),
                 f"{fmt.fmt_date(m['last'])} {fmt.fmt_time(m['last'])}",
             ])
         tbl = Table(rows, colWidths=[70 * mm, 22 * mm, 34 * mm, 48 * mm])
@@ -225,7 +243,10 @@ def build_report(kid, trackers, meds, entries, start=None, end=None) -> bytes:
         canvas.saveState()
         canvas.setFont(FONT, 7.5)
         canvas.setFillColor(MUTED)
-        canvas.drawString(18 * mm, 9 * mm, f"Health log – {kid['name']}")
+        label = Paragraph(f"Health log – {_name(kid['name'])}",
+                          ParagraphStyle("footer", fontName=FONT, fontSize=7.5, shaping=True, textColor=MUTED))
+        label.wrap(145 * mm, 10 * mm)
+        label.drawOn(canvas, 18 * mm, 8 * mm)
         canvas.drawRightString(A4[0] - 18 * mm, 9 * mm, f"Page {canvas.getPageNumber()}")
         canvas.restoreState()
 

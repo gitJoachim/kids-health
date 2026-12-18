@@ -49,6 +49,10 @@ def describe(entry: dict, tracker: dict, medicines: dict) -> str:
             unit = med["unit"] if med else ""
             parts.append(f"{fmt_num(v)} {unit}".strip())
         elif t == "number":
+            # A tracker may have been retyped before 1.1. Keep the original text readable.
+            if type(v) not in (int, float):
+                parts.append(f"{f['label']}: {v}")
+                continue
             unit = f.get("unit") or ""
             text = fmt_num(v, f.get("decimals", 1))
             label = "" if f.get("primary") or len(tracker["fields"]) == 1 else f"{f['label']} "
@@ -59,4 +63,6 @@ def describe(entry: dict, tracker: dict, medicines: dict) -> str:
             parts.append(str(v) if f.get("primary") else f"{f['label']}: {v}")
         else:
             parts.append(str(v))
+    if med and data.get("dose") is None:
+        parts.append("amount unknown")
     return ", ".join(parts)

@@ -4,8 +4,10 @@ A small self-hosted app for sick days: log temperature, poop, medicine and anyth
 else you set up, for as many children as you like. It runs as one Docker container on
 your Synology NAS, stores everything in one SQLite file, and needs no internet.
 
-- **Today:** big tiles to log something in a couple of taps, plus the last value of each.
-  The medicine tile shows when each medicine was last given and when the gap you set ends.
+- **Today** shows the last value on each tile. While the screen is visible and no form
+  is open, it checks for updates every 30 seconds. Tap **Refresh** to check immediately.
+  The time beside it shows the last successful sync. If the check fails, the screen
+  warns you that the displayed records may be out of date.
 - **Timeline:** every entry by day; tap one to edit or delete it.
 - **Charts:** a line chart for every number (with medicine doses marked underneath),
   and counts per day for everything else.
@@ -13,6 +15,8 @@ your Synology NAS, stores everything in one SQLite file, and needs no internet.
   CSV/PDF export for the paediatrician, PIN.
 - Metric units, 24-hour time, DD.MM.YYYY dates, and both `38,5` and `38.5` work.
 - Dark mode follows your phone.
+
+See the [change notes](CHANGELOG.md) for what changed in version 1.1.0.
 
 ## Install on the Synology (Container Manager)
 
@@ -51,13 +55,19 @@ Copy the whole repository to `docker/kids-health`, change `image: …` in
 
 ## Everyday notes
 
-- **Data:** everything is in `data/kids-health.db`. Include the `docker` shared folder
-  in Hyper Backup and you're covered.
-- **Updating to a new version:** download the newest image, then recreate the
-  container. Your `data` folder is untouched. In Container Manager, open **Image**: when
-  `ghcr.io/gitjoachim/kids-health` shows that an update is available, update it, then
-  stop and start the `kids-health` project. Over SSH:
-  `cd /volume1/docker/kids-health && sudo docker compose pull && sudo docker compose up -d`.
+- **Backup and update**. The project keeps its database in the mounted `data` folder.
+  Before updating, stop the project and back up the entire folder, including any
+  SQLite journal files. Use a separate location for the backup. If the app must
+  keep running during a backup, use SQLite’s backup feature to take a snapshot.
+- **Installing an update**. Download the new image, then recreate the project’s
+  container from the same Compose file and data folder. Keep the `./data:/data`
+  mapping. In Container Manager, use the project’s **Build** action after updating
+  the image. Over SSH, run these commands from the existing project folder.
+
+  `sudo docker compose pull && sudo docker compose up -d`
+
+  Reload the app on both phones. Check the version at the bottom of **Settings**
+  and confirm your latest entries are there. Keep the backup until you have checked.
 - **Port taken?** In `docker-compose.yml`, change `"8090:8090"` to e.g. `"8091:8090"` and
   restart the project. Then use port 8091.
 - **Forgot the PIN?** In `docker-compose.yml`, remove the `#` before `RESET_PIN=true`,
@@ -72,11 +82,46 @@ Copy the whole repository to `docker/kids-health`, change `image: …` in
 
 The gap and "max per 24 h" warnings only use the numbers you type into each medicine.
 The app doesn't know any doses itself. Take the numbers from the package leaflet or
-your doctor. When you log a dose, the amount is pre-filled with the last amount you
-gave that child.
+your doctor. The last amount for that child appears as a hint only. Type the
+amount each time or explicitly select **Amount unknown**. An incomplete PDF total
+means at least one entry has no recorded amount.
+
+The form loads the selected child’s medicine history when you open it. Changing
+the time recalculates reminders against nearby entries, including the next entry
+for a backdated log. When the clock goes back, you can choose which occurrence
+of a repeated time you meant. Times use the phone’s time zone in the app and
+`APP_TZ` in exports.
+
+If another phone changes the history while you are logging, the app asks you
+to review it before saving. For conflicting edits to the same entry, copy any
+notes you want to keep, close the form, refresh and reopen the saved entry.
+
+A medicine’s unit and a tracker field’s type are locked once used. Add a new
+medicine or field for a different unit or type. You can hide the old medicine.
 
 ## Under the hood
 
 Python 3.12, FastAPI, SQLite, ReportLab for the PDF, and a plain HTML/JS front end
 with no external requests. Font: Atkinson Hyperlegible Next (SIL Open Font License,
-see `app/static/fonts/OFL-LICENSE.txt`). The container uses about 50 MB of RAM.
+see `app/static/fonts/OFL-LICENSE.txt`). Reports use DejaVu and, for names in
+Devanagari, Noto Sans Devanagari.
+
+### Running tests
+
+From the repository root, use Python 3.12 in a virtual environment and Node 20+
+to run the regression tests. Test databases are temporary.
+
+```sh
+python -m pip install -r requirements.txt httpx2==2.18.1
+python -m unittest discover -s tests -v
+node --test tests/medicine.test.js
+```
+
+For the optional two-device browser check, install Playwright locally. This test
+starts its own server on loopback and takes about 35 seconds.
+
+```sh
+python -m pip install playwright
+python -m playwright install chromium
+python tests/browser_smoke.py
+```

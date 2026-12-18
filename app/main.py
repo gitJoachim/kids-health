@@ -1,5 +1,6 @@
 """Kids Health Log: a small self-hosted tracker for sick days."""
 import csv
+import hashlib
 import io
 import json
 import math
@@ -13,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, db, fmt
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 
 app = FastAPI(title="Kids Health Log", docs_url=None, redoc_url=None, openapi_url=None)
@@ -85,11 +86,23 @@ def parse_ts(value) -> str:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=fmt.TZ)
     dt = dt.astimezone(timezone.utc)
-    if dt > datetime.now(timezone.utc) + timedelta(days=1):
-        bad("Time is in the future")
     if dt.year < 2000:
         bad("Time is not valid")
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def entry_time(value):
+    # A range end may be in the future. A recorded event may not.
+    ts = parse_ts(value)
+    now = datetime.now(timezone.utc)
+    if fmt.parse_utc(ts) > now + timedelta(seconds=60):
+        bad("Choose a time in the past. Check your phone and NAS clocks.")
+    return min(ts, now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+
+def revision():
+    # Keep using the existing column, with sub-second precision for rapid edits.
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 async def body(request: Request) -> dict:
@@ -302,12 +315,32 @@ async def change_pin(request: Request, response: Response, conn=Depends(require_
 
 # --------------------------------------------------------------------------- bootstrap
 
+def used_fields(conn, tracker_id):
+    return {row[0] for row in conn.execute(
+        "SELECT DISTINCT j.key FROM entries e, json_each(e.data) j WHERE e.tracker_id = ?",
+        (tracker_id,),
+    )}
+
+
+def medicine_used(conn, med_id):
+    return conn.execute(
+        "SELECT 1 FROM entries WHERE tracker_id = (SELECT id FROM trackers WHERE key = 'medicine')"
+        " AND json_extract(data, '$.medicine') = ? LIMIT 1", (med_id,),
+    ).fetchone() is not None
+
+
 @app.get("/api/bootstrap")
 def bootstrap(conn=Depends(require_auth)):
+    trackers = all_trackers(conn)
+    for t in trackers:
+        t["used_fields"] = sorted(used_fields(conn, t["id"]))
+    medicines = all_medicines(conn)
+    for m in medicines:
+        m["used"] = medicine_used(conn, m["id"])
     return {
         "kids": [db.kid_row(r) for r in conn.execute("SELECT * FROM kids ORDER BY id")],
-        "trackers": all_trackers(conn),
-        "medicines": all_medicines(conn),
+        "trackers": trackers,
+        "medicines": medicines,
         "kid_colors": KID_COLORS,
         "med_units": MED_UNITS,
         "version": APP_VERSION,
@@ -367,11 +400,17 @@ async def create_tracker(request: Request, conn=Depends(require_auth)):
 
 @app.put("/api/trackers/{tracker_id}")
 async def update_tracker(tracker_id: int, request: Request, conn=Depends(require_auth)):
-    current = load_tracker(conn, tracker_id)
     data = await body(request)
+    conn.execute("BEGIN IMMEDIATE")
+    current = load_tracker(conn, tracker_id)
     name = clean_str(data.get("name"), "Name", 40)
     emoji = clean_str(data.get("emoji") or current["emoji"], "Emoji", 16)
     fields = validate_fields(data.get("fields", current["fields"]), existing=current["fields"])
+    used = used_fields(conn, tracker_id)
+    types = {f["id"]: f["type"] for f in fields}
+    for f in current["fields"]:
+        if f["id"] in used and types.get(f["id"]) != f["type"]:
+            bad("Fields with saved values must keep their type. Add a new field instead.", 409)
     hidden = 1 if data.get("hidden") else 0
     conn.execute(
         "UPDATE trackers SET name = ?, emoji = ?, fields = ?, hidden = ? WHERE id = ?",
@@ -436,9 +475,13 @@ async def create_medicine(request: Request, conn=Depends(require_auth)):
 
 @app.put("/api/medicines/{med_id}")
 async def update_medicine(med_id: int, request: Request, conn=Depends(require_auth)):
-    if not conn.execute("SELECT 1 FROM medicines WHERE id = ?", (med_id,)).fetchone():
-        bad("Medicine not found", 404)
     vals = _medicine_payload(await body(request))
+    conn.execute("BEGIN IMMEDIATE")
+    row = conn.execute("SELECT unit FROM medicines WHERE id = ?", (med_id,)).fetchone()
+    if not row:
+        bad("Medicine not found", 404)
+    if vals[1] != row["unit"] and medicine_used(conn, med_id):
+        bad("This unit is used in saved entries. Hide this medicine and add a new one instead.", 409)
     conn.execute(
         "UPDATE medicines SET name=?, unit=?, default_amount=?, min_interval_hours=?, max_per_24h=?, hidden=?"
         " WHERE id = ?", (*vals, med_id),
@@ -449,12 +492,8 @@ async def update_medicine(med_id: int, request: Request, conn=Depends(require_au
 
 @app.delete("/api/medicines/{med_id}")
 def delete_medicine(med_id: int, conn=Depends(require_auth)):
-    med_tracker = conn.execute("SELECT id FROM trackers WHERE key = 'medicine'").fetchone()
-    used = conn.execute(
-        "SELECT COUNT(*) FROM entries WHERE tracker_id = ? AND json_extract(data, '$.medicine') = ?",
-        (med_tracker["id"], med_id),
-    ).fetchone()[0]
-    if used:
+    conn.execute("BEGIN IMMEDIATE")
+    if medicine_used(conn, med_id):
         bad("This medicine is used in past entries. Hide it instead, so the history stays intact.", 409)
     conn.execute("DELETE FROM medicines WHERE id = ?", (med_id,))
     conn.commit()
@@ -488,6 +527,49 @@ def list_entries(kid_id: int, start: str = None, end: str = None, tracker_id: in
     return _query_entries(conn, kid_id, start, end, tracker_id, min(max(limit, 1), 5000))
 
 
+def medicine_history(conn, kid_id):
+    """Only the timing and amount data needed for this child's medicine sheet."""
+    medicines = all_medicines(conn)
+    events = [dict(r) for r in conn.execute(
+        "SELECT id, ts, updated_at, json_extract(data, '$.medicine') AS medicine,"
+        " json_extract(data, '$.dose') AS dose FROM entries WHERE kid_id = ?"
+        " AND tracker_id = (SELECT id FROM trackers WHERE key = 'medicine')"
+        " ORDER BY ts DESC, id DESC", (kid_id,),
+    )]
+    # Include the settings so a change to an interval or unit also requires review.
+    signature = json.dumps([kid_id, medicines, events], sort_keys=True).encode()
+    return {"kid_id": kid_id, "medicines": medicines, "events": events,
+            "revision": hashlib.sha256(signature).hexdigest()}
+
+
+@app.get("/api/kids/{kid_id}/medicine-history")
+def get_medicine_history(kid_id: int, conn=Depends(require_auth)):
+    conn.execute("BEGIN")
+    load_kid(conn, kid_id)
+    return medicine_history(conn, kid_id)
+
+
+def check_medicine(conn, kid_id, tracker, data, values):
+    if tracker["key"] != "medicine":
+        return
+    if not data.get("history_revision"):
+        bad("Reload the app to check the latest medicine history.", 409)
+    if data["history_revision"] != medicine_history(conn, kid_id)["revision"]:
+        bad("Medicine history changed. Review the latest entries before saving.", 409)
+    if "dose" not in values and data.get("amount_unknown") is not True:
+        bad("Enter an amount or mark it as unknown.")
+
+
+def checked_entry(conn, entry_id, expected):
+    row = conn.execute("SELECT * FROM entries WHERE id = ?", (entry_id,)).fetchone()
+    if not row:
+        bad("This entry was deleted. Close the form and refresh.", 404)
+    if not expected or expected != row["updated_at"]:
+        bad("This entry changed on another device. Your changes were not saved. "
+            "Copy any notes, close the form and refresh before editing again.", 409)
+    return row
+
+
 @app.post("/api/entries")
 async def create_entry(request: Request, conn=Depends(require_auth)):
     data = await body(request)
@@ -495,11 +577,13 @@ async def create_entry(request: Request, conn=Depends(require_auth)):
         kid_id, tracker_id = int(data.get("kid_id")), int(data.get("tracker_id"))
     except (TypeError, ValueError):
         bad("Invalid entry")
+    conn.execute("BEGIN IMMEDIATE")
     load_kid(conn, kid_id)
     tracker = load_tracker(conn, tracker_id)
     note = clean_str(data.get("note"), "Note", 2000, required=False)
     values = validate_entry_data(conn, tracker, data.get("data"), note)
-    ts, now = parse_ts(data.get("ts")), db.now_iso()
+    check_medicine(conn, kid_id, tracker, data, values)
+    ts, now = entry_time(data.get("ts")), revision()
     cur = conn.execute(
         "INSERT INTO entries (kid_id, tracker_id, ts, data, note, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
         (kid_id, tracker_id, ts, json.dumps(values, ensure_ascii=False), note, now, now),
@@ -510,24 +594,26 @@ async def create_entry(request: Request, conn=Depends(require_auth)):
 
 @app.put("/api/entries/{entry_id}")
 async def update_entry(entry_id: int, request: Request, conn=Depends(require_auth)):
-    row = conn.execute("SELECT * FROM entries WHERE id = ?", (entry_id,)).fetchone()
-    if not row:
-        bad("Entry not found", 404)
     data = await body(request)
+    conn.execute("BEGIN IMMEDIATE")
+    row = checked_entry(conn, entry_id, data.get("revision"))
     tracker = load_tracker(conn, row["tracker_id"])
     note = clean_str(data.get("note"), "Note", 2000, required=False)
     values = validate_entry_data(conn, tracker, data.get("data"), note)
-    ts = parse_ts(data.get("ts"))
+    check_medicine(conn, row["kid_id"], tracker, data, values)
+    ts = row["ts"] if data.get("ts") == row["ts"] else entry_time(data.get("ts"))
     conn.execute(
         "UPDATE entries SET ts = ?, data = ?, note = ?, updated_at = ? WHERE id = ?",
-        (ts, json.dumps(values, ensure_ascii=False), note, db.now_iso(), entry_id),
+        (ts, json.dumps(values, ensure_ascii=False), note, revision(), entry_id),
     )
     conn.commit()
     return db.entry_row(conn.execute("SELECT * FROM entries WHERE id = ?", (entry_id,)).fetchone())
 
 
 @app.delete("/api/entries/{entry_id}")
-def delete_entry(entry_id: int, conn=Depends(require_auth)):
+def delete_entry(entry_id: int, revision: str = None, conn=Depends(require_auth)):
+    conn.execute("BEGIN IMMEDIATE")
+    checked_entry(conn, entry_id, revision)
     conn.execute("DELETE FROM entries WHERE id = ?", (entry_id,))
     conn.commit()
     return {"ok": True}
@@ -537,10 +623,11 @@ def delete_entry(entry_id: int, conn=Depends(require_auth)):
 def kid_summary(kid_id: int, conn=Depends(require_auth)):
     load_kid(conn, kid_id)
     last = {}
+    now = db.now_iso()
     for t in all_trackers(conn):
         r = conn.execute(
-            "SELECT * FROM entries WHERE kid_id = ? AND tracker_id = ? ORDER BY ts DESC, id DESC LIMIT 1",
-            (kid_id, t["id"]),
+            "SELECT * FROM entries WHERE kid_id = ? AND tracker_id = ? AND ts <= ? ORDER BY ts DESC, id DESC LIMIT 1",
+            (kid_id, t["id"], now),
         ).fetchone()
         if r:
             last[t["id"]] = db.entry_row(r)
@@ -548,14 +635,14 @@ def kid_summary(kid_id: int, conn=Depends(require_auth)):
     since = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
     meds = []
     for r in conn.execute(
-        "SELECT json_extract(data, '$.medicine') AS mid, MAX(ts) AS last_ts, SUM(ts >= ?) AS count_24h"
-        " FROM entries WHERE kid_id = ? AND tracker_id = ? GROUP BY mid ORDER BY last_ts DESC",
-        (since, kid_id, med_tracker),
+        "SELECT json_extract(data, '$.medicine') AS mid, MAX(ts) AS last_ts, SUM(ts > ?) AS count_24h"
+        " FROM entries WHERE kid_id = ? AND tracker_id = ? AND ts <= ? GROUP BY mid ORDER BY last_ts DESC",
+        (since, kid_id, med_tracker, now),
     ):
         dose = conn.execute(
             "SELECT json_extract(data, '$.dose') FROM entries WHERE kid_id = ? AND tracker_id = ?"
-            " AND json_extract(data, '$.medicine') = ? ORDER BY ts DESC, id DESC LIMIT 1",
-            (kid_id, med_tracker, r["mid"]),
+            " AND json_extract(data, '$.medicine') = ? AND ts <= ? ORDER BY ts DESC, id DESC LIMIT 1",
+            (kid_id, med_tracker, r["mid"], now),
         ).fetchone()[0]
         meds.append({"medicine_id": r["mid"], "last_ts": r["last_ts"], "last_dose": dose,
                      "count_24h": r["count_24h"] or 0})
@@ -576,7 +663,8 @@ def _export_rows(conn, kid_id, start, end):
 
 def _filename(kids, kid_id, ext):
     who = kids[kid_id]["name"] if kid_id is not None else "all-kids"
-    safe = "".join(c if c.isalnum() or c in "-_" else "-" for c in who)
+    safe = "".join(c if c.isascii() and (c.isalnum() or c in "-_") else "-" for c in who)
+    safe = safe.strip("-_") or f"child-{kid_id}"
     return f"health-log-{safe}-{datetime.now(fmt.TZ).strftime('%Y-%m-%d')}.{ext}"
 
 

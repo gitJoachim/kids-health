@@ -57,6 +57,7 @@ function duration(ms) {
 }
 function ago(ts) {
   const ms = Date.now() - new Date(ts).getTime();
+  if (ms < 0) return 'future time';
   return ms < 60000 ? 'just now' : `${duration(ms)} ago`;
 }
 function toInputValue(d) {
@@ -82,7 +83,7 @@ const S = {
   view: ['today', 'timeline', 'charts', 'settings'].includes(store.get('kh.view')) ? store.get('kh.view') : 'today',
   kidId: Number(store.get('kh.kid')) || null,
   kids: [], trackers: [], medicines: [], kidColors: [], medUnits: [], version: '',
-  summary: null, recent: [],
+  summary: null, recent: [], syncedAt: null, syncFailed: false,
   tl: { range: '3d', tracker: null, entries: [] },
   ch: { range: '3d', entries: [], sel: null },
   exp: { kid: null, from: '', to: '' },
@@ -91,17 +92,22 @@ const S = {
 let draft = null;      // entry being logged / edited
 let tdraft = null;     // tracker being edited
 let locked = false;
+let viewRequest = 0;
+let loading = false;
+let opening = 0;
 
 async function api(method, url, data) {
-  const opt = { method, headers: {}, credentials: 'same-origin' };
+  const opt = { method, headers: {}, credentials: 'same-origin', cache: 'no-store' };
   if (data !== undefined) {
     opt.headers['Content-Type'] = 'application/json';
     opt.body = JSON.stringify(data);
   }
   let res;
-  try { res = await fetch(url, opt); } catch {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try { res = await fetch(url, { ...opt, signal: controller.signal }); } catch {
     throw new Error('Can’t reach the NAS. Check that you’re on home Wi-Fi or VPN.');
-  }
+  } finally { clearTimeout(timeout); }
   let out = {};
   try { out = await res.json(); } catch { /* empty body */ }
   if (res.status === 401 && !['/api/login', '/api/pin'].some((p) => url.startsWith(p))) {
@@ -109,7 +115,11 @@ async function api(method, url, data) {
     renderLock();
     throw new Error('Not logged in');
   }
-  if (!res.ok) throw new Error(out.error || `Something went wrong (${res.status})`);
+  if (!res.ok) {
+    const err = new Error(out.error || `Something went wrong (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
   return out;
 }
 
@@ -137,7 +147,7 @@ function remember(entries) {
 
 function valueText(f, v, e) {
   switch (f.type) {
-    case 'number': return `${fmtNum(v, f.decimals ?? 1)}${f.unit ? ` ${f.unit}` : ''}`;
+    case 'number': return typeof v !== 'number' ? String(v) : `${fmtNum(v, f.decimals ?? 1)}${f.unit ? ` ${f.unit}` : ''}`;
     case 'dose': { const m = med(e.data.medicine); return `${fmtNum(v)}${m ? ` ${m.unit}` : ''}`; }
     case 'medicine': { const m = med(v); return m ? m.name : 'Unknown medicine'; }
     case 'bool': return `${f.label}: ${v ? 'yes' : 'no'}`;
@@ -148,7 +158,7 @@ function valueText(f, v, e) {
 function describe(e, t) {
   if (t.key === 'medicine') {
     const name = valueText({ type: 'medicine' }, e.data.medicine, e);
-    const dose = e.data.dose != null ? ` ${valueText({ type: 'dose' }, e.data.dose, e)}` : '';
+    const dose = e.data.dose != null ? ` ${valueText({ type: 'dose' }, e.data.dose, e)}` : ' · amount unknown';
     const rest = t.fields.filter((f) => !f.locked && e.data[f.id] != null && e.data[f.id] !== '')
       .map((f) => (f.type === 'choice' ? `${f.label}: ${e.data[f.id]}` : valueText(f, e.data[f.id], e)));
     return { main: name + dose, rest: rest.join(', ') };
@@ -179,20 +189,8 @@ async function start() {
 }
 
 async function reloadAll() {
-  try {
-    const b = await api('GET', '/api/bootstrap');
-    Object.assign(S, {
-      kids: b.kids, trackers: b.trackers, medicines: b.medicines,
-      kidColors: b.kid_colors, medUnits: b.med_units, version: b.version,
-    });
-    if (!kidById(S.kidId)) S.kidId = S.kids[0] ? S.kids[0].id : null;
-    applyKidTheme();
-    locked = false;
-    await loadView();
-    render();
-  } catch (err) {
-    if (err.message !== 'Not logged in') renderFatal(err.message);
-  }
+  locked = false;
+  await refresh(true);
 }
 
 function rangeStart(r) {
@@ -200,31 +198,70 @@ function rangeStart(r) {
   return hours ? new Date(Date.now() - hours * HOUR) : null;
 }
 
-async function loadView() {
-  if (!S.kidId) return;
-  const k = S.kidId;
-  if (S.view === 'today') {
-    const since = new Date(Date.now() - 24 * HOUR).toISOString();
-    const [sum, recent] = await Promise.all([
-      api('GET', `/api/kids/${k}/summary`),
-      api('GET', `/api/entries?kid_id=${k}&start=${encodeURIComponent(since)}&limit=300`),
-    ]);
-    S.summary = sum;
-    S.recent = remember(recent);
-  } else if (S.view === 'timeline') {
-    const startD = rangeStart(S.tl.range);
-    let url = `/api/entries?kid_id=${k}&limit=3000`;
-    if (startD) url += `&start=${encodeURIComponent(startD.toISOString())}`;
-    if (S.tl.tracker) url += `&tracker_id=${S.tl.tracker}`;
-    S.tl.entries = remember(await api('GET', url));
-  } else if (S.view === 'charts') {
-    const startD = rangeStart(S.ch.range);
-    S.ch.entries = remember(await api('GET', `/api/entries?kid_id=${k}&limit=5000&start=${encodeURIComponent(startD.toISOString())}`));
+// Fetch into local variables. Only the newest request can publish its results.
+async function refresh(reset = false) {
+  const request = ++viewRequest;
+  const view = S.view;
+  const requestedKid = S.kidId;
+  loading = true;
+  if (reset) {
+    opening++;
+    S.summary = null;
+    S.recent = [];
+    S.tl.entries = [];
+    S.ch.entries = [];
+    S.entries.clear();
+    S.syncedAt = null;
+    S.syncFailed = false;
+    if (S.kids.length && view !== 'settings') render();
   }
+  try {
+    const b = await api('GET', '/api/bootstrap');
+    if (request !== viewRequest) return;
+    const k = b.kids.find((item) => item.id === requestedKid)?.id ?? b.kids[0]?.id ?? null;
+    let summary = null, entries = [];
+    if (k && view === 'today') {
+      const since = new Date(Date.now() - 24 * HOUR).toISOString();
+      [summary, entries] = await Promise.all([
+        api('GET', `/api/kids/${k}/summary`),
+        api('GET', `/api/entries?kid_id=${k}&start=${encodeURIComponent(since)}&limit=300`),
+      ]);
+    } else if (k && (view === 'timeline' || view === 'charts')) {
+      const timeline = view === 'timeline';
+      const start = rangeStart(timeline ? S.tl.range : S.ch.range);
+      const params = new URLSearchParams({ kid_id: k, limit: timeline ? 3000 : 5000 });
+      if (start) params.set('start', start.toISOString());
+      if (timeline && S.tl.tracker) params.set('tracker_id', S.tl.tracker);
+      entries = await api('GET', `/api/entries?${params}`);
+    }
+    if (request !== viewRequest || locked) return;
+    Object.assign(S, {
+      kids: b.kids, trackers: b.trackers, medicines: b.medicines, kidId: k,
+      kidColors: b.kid_colors, medUnits: b.med_units, version: b.version,
+      syncedAt: new Date(), syncFailed: false, summary,
+    });
+    S.entries.clear();
+    if (view === 'today') S.recent = remember(entries);
+    if (view === 'timeline') S.tl.entries = remember(entries);
+    if (view === 'charts') S.ch.entries = remember(entries);
+    applyKidTheme();
+  } catch (err) {
+    if (request !== viewRequest || locked) return;
+    S.syncFailed = true;
+    if (!S.version || view === 'settings') { renderFatal(err.message); return; }
+    toast(err.message);
+  } finally {
+    if (request === viewRequest) loading = false;
+  }
+  render();
 }
 
-async function refresh() {
-  try { await loadView(); render(); } catch (err) { if (err.message !== 'Not logged in') toast(err.message); }
+function syncBar() {
+  const label = S.syncedAt ? `Last synced ${whenLabel(S.syncedAt)}:${pad(S.syncedAt.getSeconds())}` : 'Waiting for data';
+  const status = S.syncFailed ? `Sync failed · ${label}` : (loading ? 'Syncing…' : label);
+  return `<div class="sync-bar ${S.syncFailed ? 'failed' : ''}">
+    <span role="status">${esc(status)}</span>
+    <button class="link-btn" data-action="refresh" ${loading ? 'disabled' : ''}>↻ Refresh</button></div>`;
 }
 
 // ------------------------------------------------------------------ shell
@@ -259,7 +296,8 @@ function render() {
     body = welcomeView();
   } else {
     header = kidBar();
-    body = S.view === 'timeline' ? timelineView() : S.view === 'charts' ? chartsView() : todayView();
+    body = syncBar();
+    if (S.syncedAt) body += S.view === 'timeline' ? timelineView() : S.view === 'charts' ? chartsView() : todayView();
   }
   app.innerHTML = `${header}<main class="view">${body}</main>${tabBar()}`;
 }
@@ -277,6 +315,9 @@ function lockMark() {
 }
 
 function renderLock() {
+  ++viewRequest;
+  ++opening;
+  loading = false;
   locked = true;
   $('#app').innerHTML = `<div class="lock"><div class="lock-card">${lockMark()}
     <h1>Kids Health Log</h1><p>Enter your PIN to open the log.</p>
@@ -337,7 +378,7 @@ function tile(t, size) {
   let flag = '';
   if (last) {
     const v = last.data[primary.id];
-    if (primary.type === 'number' && v !== undefined) {
+    if (primary.type === 'number' && typeof v === 'number') {
       value = `<span class="tile-value">${fmtNum(v, primary.decimals ?? 1)}${primary.unit ? `<small> ${esc(primary.unit)}</small>` : ''}</span>`;
       if (primary.ref !== undefined && v >= primary.ref) {
         flag = `<span class="tile-flag"><span aria-hidden="true">▲</span> At or above ${fmtNum(primary.ref, primary.decimals ?? 1)} ${esc(primary.unit || '')}</span>`;
@@ -367,9 +408,10 @@ function medStatus(ms) {
     gap = `<span class="gap ${done ? 'done' : ''}"><span class="gap-bar" aria-hidden="true"><span style="width:${(pct * 100).toFixed(1)}%"></span></span>
       <span class="gap-text">${done ? `${hours} has passed` : `${hours} ends ${whenLabel(new Date(last.getTime() + need))}`}</span></span>`;
   }
+  const amount = ms.last_dose == null ? 'Amount unknown' : `${fmtNum(ms.last_dose)} ${esc(m.unit)}`;
   const count = m.max_per_24h ? `${ms.count_24h} of ${m.max_per_24h} in 24 h` : `${ms.count_24h}× in 24 h`;
   return `<span class="med-row"><span class="med-name">${esc(m.name)}</span><span class="med-count">${count}</span>
-    <span class="med-when">${fmtNum(ms.last_dose)} ${esc(m.unit)} at ${fmtTime(last)}, ${ago(ms.last_ts)}</span>${gap}</span>`;
+    <span class="med-when">${amount} at ${fmtTime(last)}, ${ago(ms.last_ts)}</span>${gap}</span>`;
 }
 
 function medTile(t, size) {
@@ -607,6 +649,7 @@ function openSheet(html) {
   document.body.classList.add('sheet-open');
 }
 function closeSheet() {
+  opening++;
   $('#sheet-root').innerHTML = '';
   document.body.classList.remove('sheet-open');
   draft = null;
@@ -655,12 +698,15 @@ function fieldHtml(f) {
   switch (f.type) {
     case 'number': {
       const lv = lastValue(f.id);
-      const ph = lv !== undefined ? fmtNum(lv, f.decimals ?? 1) : f.id === 'temp' ? '37,0' : '';
-      return numberField(f, v !== undefined ? fmtNum(v, f.decimals ?? 1) : '', f.unit || '', ph);
+      const ph = typeof lv === 'number' ? fmtNum(lv, f.decimals ?? 1) : f.id === 'temp' ? '37,0' : '';
+      return numberField(f, v != null ? String(v).replace('.', ',') : '', f.unit || '', ph);
     }
     case 'dose': {
-      const m = med(draft.data.medicine);
-      return numberField(f, v !== undefined ? fmtNum(v) : '', m ? m.unit : '', m ? '' : 'Pick a medicine first');
+      const m = selectedMedicine();
+      const unknown = draft.entry && v == null;
+      return numberField(f, v != null ? String(v).replace('.', ',') : '', m?.unit || '', '') +
+        `<p id="dose-hint" class="hint" aria-live="polite"></p>
+        <label class="check amount-unknown"><input type="checkbox" id="amount-unknown" ${unknown ? 'checked' : ''}> Amount unknown</label>`;
     }
     case 'choice':
       return `<fieldset class="field"><legend>${esc(f.label)}</legend><div class="chips">${f.options.map((o) =>
@@ -672,14 +718,14 @@ function fieldHtml(f) {
     case 'text':
       return `<div class="field"><label for="f-${f.id}">${esc(f.label)}</label><textarea id="f-${f.id}" data-f="${f.id}" rows="3">${esc(v || '')}</textarea></div>`;
     case 'medicine': {
-      const list = S.medicines.filter((m) => !m.hidden || m.id === v);
+      const list = draft.history.medicines.filter((m) => !m.hidden || m.id === v);
       if (!list.length) {
         return `<div class="field"><p class="notice" style="background:var(--surface-2);color:var(--ink)">You haven’t added any medicines yet.</p>
           <button type="button" class="link-btn" data-action="goto-meds">Add a medicine in Settings</button></div>`;
       }
       return `<fieldset class="field"><legend>${esc(f.label)}</legend><div class="chips">${list.map((m) =>
         `<button type="button" class="chip" data-action="pick-med" data-v="${m.id}" aria-pressed="${v === m.id}">${esc(m.name)}</button>`).join('')}</div>
-        <div id="med-notice"></div></fieldset>`;
+        <div id="med-notice" aria-live="polite"></div></fieldset>`;
     }
     default: return '';
   }
@@ -691,15 +737,40 @@ function timeHtml() {
   return `<fieldset class="field"><legend>Time</legend><div class="chips">${opts.map(([v, l]) =>
     `<button type="button" class="chip" data-action="when" data-v="${v}" aria-pressed="${draft.whenMode === v}">${l}</button>`).join('')}</div>
     <input id="f-when" class="input" type="datetime-local" style="margin-top:10px" ${custom ? '' : 'hidden'}
-      value="${toInputValue(draft.when || new Date())}" aria-label="Date and time"></fieldset>`;
+      value="${toInputValue(draft.when || new Date())}" aria-label="Date and time">
+    <select id="time-fold" aria-label="Repeated hour" hidden>
+      <option value="first">First occurrence · before clock change</option>
+      <option value="second">Second occurrence · after clock change</option>
+    </select></fieldset>`;
 }
 
-function openEntry(trackerId, entry) {
+async function openEntry(trackerId, entry) {
   const t = tracker(trackerId);
   if (!t) return;
   const k = kidById(entry ? entry.kid_id : S.kidId);
+  if (!k || k.id !== S.kidId || !S.syncedAt) return;
+  const ticket = ++opening;
+  let history;
+  if (t.key === 'medicine') {
+    try {
+      history = await api('GET', `/api/kids/${k.id}/medicine-history`);
+    } catch (err) {
+      if (ticket === opening && !locked) {
+        S.syncFailed = true;
+        render();
+        toast(err.message);
+      }
+      return;
+    }
+    if (ticket !== opening || locked || history.kid_id !== S.kidId || sheetOpen()) return;
+    if (entry && !history.events.some((e) => e.id === entry.id && e.updated_at === entry.revision)) {
+      toast('This entry changed. Open the updated entry.');
+      await refresh();
+      return;
+    }
+  }
   draft = {
-    t, entry, kidId: k.id,
+    t, entry, kidId: k.id, history,
     data: entry ? { ...entry.data } : {},
     whenMode: entry ? 'custom' : 'now',
     when: entry ? new Date(entry.ts) : null,
@@ -707,7 +778,7 @@ function openEntry(trackerId, entry) {
   const title = entry ? `Edit ${esc(t.name.toLowerCase())}` : `<span aria-hidden="true">${esc(t.emoji)}</span> ${esc(t.name)}`;
   openSheet(`${sheetHead(title)}
     <p class="for-kid" style="--c:${k.color}"><span class="dot" aria-hidden="true"></span>${esc(k.name)}</p>
-    <form id="entry-form" novalidate>
+    <form id="entry-form" class="${history ? 'medicine-form' : ''}" novalidate>
       ${t.fields.map(fieldHtml).join('')}
       ${timeHtml()}
       <div class="field"><label for="f-note">Note <span class="opt">(optional)</span></label>
@@ -718,52 +789,77 @@ function openEntry(trackerId, entry) {
         <button type="submit" class="btn primary">${entry ? 'Save changes' : `Save for ${esc(k.name)}`}</button>
       </div>
     </form>`);
-  if (t.key === 'medicine') updateMedNotice();
+  updateTimeChoice();
+  if (history) updateMedNotice();
+}
+
+function selectedMedicine() {
+  return draft.history?.medicines.find((m) => m.id === draft.data.medicine);
 }
 
 function updateMedNotice() {
+  const m = selectedMedicine();
+  const unknown = $('#amount-unknown');
+  const input = $('#f-dose');
+  unknown.disabled = !m;
+  input.disabled = !m || unknown.checked;
+  $$('[data-field="dose"] .step').forEach((el) => { el.disabled = input.disabled; });
+  const hint = $('#dose-hint');
   const box = $('#med-notice');
-  if (!box || !draft) return;
-  const m = med(draft.data.medicine);
-  let html = '';
-  if (m && !draft.entry && S.summary) {
-    const st = S.summary.medicines.find((x) => x.medicine_id === m.id);
-    if (st) {
-      const since = Date.now() - new Date(st.last_ts).getTime();
-      if (m.min_interval_hours && since < m.min_interval_hours * HOUR) {
-        const ends = new Date(new Date(st.last_ts).getTime() + m.min_interval_hours * HOUR);
-        html += `<p class="notice"><span aria-hidden="true">⚠︎</span><span>Last ${esc(m.name)} was <b>${duration(since)} ago</b>. The gap you set is ${fmtNum(m.min_interval_hours)} h, so it ends at ${whenLabel(ends)}.</span></p>`;
-      }
-      if (m.max_per_24h && st.count_24h >= m.max_per_24h) {
-        html += `<p class="notice"><span aria-hidden="true">⚠︎</span><span><b>${st.count_24h} doses</b> in the last 24 h. The limit you set for ${esc(m.name)} is ${m.max_per_24h}.</span></p>`;
-      }
+  hint.textContent = m ? '' : 'Choose a medicine first.';
+  if (!box) return;
+  box.innerHTML = '';
+  const when = entryTime();
+  if (!m || !when) return;
+
+  const at = when.getTime();
+  const { previous, next, peak } = medicineContext(draft.history.events, m.id, draft.entry?.id, at);
+  if (previous) {
+    const amount = previous.dose == null ? 'amount unknown' : `${fmtNum(previous.dose)} ${m.unit}`;
+    hint.textContent = `Previous entry · ${amount} at ${whenLabel(new Date(previous.ts))}`;
+  } else if (m.default_amount != null) {
+    hint.textContent = `Usual amount in Settings · ${fmtNum(m.default_amount)} ${m.unit}`;
+  } else {
+    hint.textContent = 'No earlier entry for this child.';
+  }
+
+  const messages = [];
+  if (at > Date.now() + 60000) messages.push('This time is in the future.');
+  const gap = m.min_interval_hours * HOUR;
+  for (const other of [previous, next]) {
+    if (!other) continue;
+    const time = Date.parse(other.ts);
+    const distance = Math.abs(time - at);
+    if (distance < gap) {
+      const interval = `${fmtNum(m.min_interval_hours)} h gap`;
+      const label = whenLabel(new Date(time));
+      messages.push(other === previous
+        ? `Previous entry at ${label}. The ${interval} ends at ${whenLabel(new Date(time + gap))}.`
+        : `Next entry at ${label}, within the ${interval} you set.`);
     }
   }
-  box.innerHTML = html;
+  if (m.max_per_24h && peak >= m.max_per_24h) {
+    messages.push(`This would make ${peak + 1} doses within 24 h. You set a limit of ${m.max_per_24h}.`);
+  }
+  box.innerHTML = messages.map((msg) => `<p class="notice">⚠︎ ${esc(msg)}</p>`).join('');
 }
 
 function pickMedicine(id) {
-  const m = med(id);
-  draft.data.medicine = m.id;
-  $$('[data-action="pick-med"]').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.v) === m.id)));
-  const unit = $('[data-unit="dose"]');
-  if (unit) unit.textContent = m.unit;
-  const input = $('#f-dose');
-  if (input) {
-    input.placeholder = '';
-    if (!draft.entry || !input.value) {
-      const st = S.summary && S.summary.medicines.find((x) => x.medicine_id === m.id);
-      const amount = st && st.last_dose != null ? st.last_dose : m.default_amount;
-      input.value = amount != null ? fmtNum(amount) : '';
-    }
+  if (id !== draft.data.medicine) {
+    draft.data.medicine = id;
+    delete draft.data.dose;
+    $('#f-dose').value = '';
+    $('#amount-unknown').checked = false;
   }
+  $$('[data-action="pick-med"]').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.v) === id)));
+  $('[data-unit="dose"]').textContent = selectedMedicine().unit;
   updateMedNotice();
 }
 
 function stepNumber(fid, dir) {
   const f = draft.t.fields.find((x) => x.id === fid);
   const input = $(`#f-${fid}`);
-  const m = med(draft.data.medicine);
+  const m = selectedMedicine();
   if (f.type === 'dose' && !m) { toast('Pick a medicine first'); return; }
   const step = stepFor(f, m && m.unit);
   let v = parseNum(input.value);
@@ -778,11 +874,31 @@ function stepNumber(fid, dir) {
   input.value = fmtNum(v, f.type === 'dose' ? undefined : (f.decimals ?? 1));
 }
 
+// datetime-local drops seconds and cannot distinguish a repeated hour.
+function updateTimeChoice() {
+  const fold = $('#time-fold');
+  const val = $('#f-when').value;
+  const first = new Date(val);
+  const tomorrow = new Date(first);
+  tomorrow.setDate(first.getDate() + 1);
+  const minutes = tomorrow.getTimezoneOffset() - first.getTimezoneOffset();
+  const later = new Date(first.getTime() + minutes * 60000);
+  fold.hidden = draft.whenMode !== 'custom' || !(minutes > 0 && toInputValue(later) === val);
+  fold.dataset.minutes = String(minutes);
+  fold.value = !fold.hidden && draft.when?.getTimezoneOffset() === later.getTimezoneOffset() ? 'second' : 'first';
+}
+
 function entryTime() {
   if (draft.whenMode === 'custom') {
     const val = $('#f-when').value;
-    const d = val ? new Date(val) : null;
-    return d && !Number.isNaN(d.getTime()) ? d : null;
+    const d = new Date(val);
+    if (!val || !Number.isFinite(d.getTime()) || toInputValue(d) !== val) return null;
+    const fold = $('#time-fold');
+    if (!fold.hidden && fold.value === 'second') d.setTime(d.getTime() + Number(fold.dataset.minutes) * 60000);
+    if (draft.when && toInputValue(draft.when) === val && draft.when.getTimezoneOffset() === d.getTimezoneOffset()) {
+      return draft.when;
+    }
+    return d;
   }
   if (draft.whenMode === 'now') return new Date();
   return new Date(Date.now() - Number(draft.whenMode) * 60000);
@@ -792,7 +908,7 @@ async function submitEntry(form) {
   const data = { ...draft.data };
   for (const f of draft.t.fields) {
     if (f.type === 'number' || f.type === 'dose') {
-      const n = parseNum($(`#f-${f.id}`).value);
+      const n = f.type === 'dose' && $('#amount-unknown').checked ? null : parseNum($(`#f-${f.id}`).value);
       if (Number.isNaN(n)) { showError(form, `${f.label} must be a number, like 38,5`); return; }
       if (n === null) delete data[f.id]; else data[f.id] = n;
     } else if (f.type === 'text') {
@@ -802,7 +918,18 @@ async function submitEntry(form) {
   }
   const when = entryTime();
   if (!when) { showError(form, 'Pick a date and time'); return; }
-  const payload = { ts: when.toISOString(), data, note: $('#f-note').value.trim() };
+  const current = draft;
+  const ts = when === draft.when ? draft.entry.ts : when.toISOString();
+  const payload = { ts, data, note: $('#f-note').value.trim(), revision: draft.entry?.revision };
+  if (draft.history) {
+    if (!selectedMedicine()) { showError(form, 'Pick a medicine'); return; }
+    payload.history_revision = draft.history.revision;
+    payload.amount_unknown = $('#amount-unknown').checked;
+    if (data.dose == null && !payload.amount_unknown) {
+      showError(form, 'Enter an amount or mark it as unknown.');
+      return;
+    }
+  }
   const btn = $('button[type="submit"]', form);
   btn.disabled = true;
   try {
@@ -814,11 +941,42 @@ async function submitEntry(form) {
       await api('POST', '/api/entries', { ...payload, kid_id: draft.kidId, tracker_id: draft.t.id });
       toast(`Saved for ${k.name}`);
     }
-    closeSheet();
+    if (draft === current) closeSheet();
     await refresh();
   } catch (err) {
+    if (draft !== current) return;
     btn.disabled = false;
     showError(form, err.message);
+    if (err.status === 409 && draft.history) {
+      btn.disabled = true;
+      const fresh = await api('GET', `/api/kids/${current.kidId}/medicine-history`);
+      if (draft !== current) return;
+      if (current.entry && !fresh.events.some((e) => e.id === current.entry.id && e.updated_at === current.entry.revision)) {
+        const updated = fresh.events.find((e) => e.id === current.entry.id);
+        if (updated) {
+          const m = fresh.medicines.find((item) => item.id === updated.medicine);
+          const amount = updated.dose == null ? 'amount unknown' : `${fmtNum(updated.dose)} ${m?.unit || ''}`;
+          showError(form, `Saved on the other device: ${m?.name || 'Medicine'} · ${amount} at ${whenLabel(new Date(updated.ts))}. ${err.message}`);
+        }
+        return;
+      }
+      if (JSON.stringify(fresh.medicines) !== JSON.stringify(current.history.medicines)) {
+        showError(form, 'Medicine settings changed. Close this form and reopen it to check the new settings.');
+        btn.disabled = true;
+        return;
+      }
+      current.history = fresh;
+      updateMedNotice();
+      btn.disabled = false;
+      const notices = $('#med-notice');
+      if (notices) {
+        const prompt = document.createElement('p');
+        prompt.className = 'notice';
+        prompt.textContent = 'History changed. Review the updated information before saving again.';
+        notices.prepend(prompt);
+        notices.scrollIntoView({ block: 'center' });
+      }
+    }
   }
 }
 
@@ -929,7 +1087,8 @@ function fieldBox(f, i) {
     const what = f.type === 'medicine' ? 'Picked from your medicine list' : 'Unit comes from the medicine';
     return `<div class="fbox fbox-locked"><span><b>${esc(f.label)}</b><br>${what}</span><span class="tag">Built in</span></div>`;
   }
-  const typeSel = `<select data-fi="${i}" data-prop="type" aria-label="Type">${FIELD_TYPES.map(([v, l]) => `<option value="${v}" ${f.type === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+  const used = tdraft.used_fields?.includes(f.id);
+  const typeSel = `<select ${used ? 'disabled' : ''} data-fi="${i}" data-prop="type" aria-label="Type">${FIELD_TYPES.map(([v, l]) => `<option value="${v}" ${f.type === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
   let extra = '';
   if (f.type === 'number') {
     extra = `<div class="fbox-row"><div class="field"><label>Unit</label><input class="input" data-fi="${i}" data-prop="unit" maxlength="12" value="${esc(f.unit || '')}" placeholder="e.g. ml, kg, °C"></div>
@@ -939,7 +1098,7 @@ function fieldBox(f, i) {
   }
   return `<div class="fbox"><div class="fbox-row"><div class="field"><label>Field name</label><input class="input" data-fi="${i}" data-prop="label" maxlength="40" value="${esc(f.label)}" placeholder="e.g. Amount"></div>
     <div class="field"><label>Type</label>${typeSel}</div></div>${extra}
-    ${tdraft.key && f.primary ? '' : `<button type="button" class="link-btn danger" data-action="rm-field" data-i="${i}">Remove field</button>`}</div>`;
+    ${used ? '<p class="hint">Type locked to keep saved values. Add a new field for a different type.</p>' : tdraft.key && f.primary ? '' : `<button type="button" class="link-btn danger" data-action="rm-field" data-i="${i}">Remove field</button>`}</div>`;
 }
 
 function renderTrackerSheet() {
@@ -994,14 +1153,15 @@ function openMedicine(m) {
     <form id="med-form" data-id="${m ? m.id : ''}" novalidate>
       <div class="field"><label for="m-name">Name</label><input id="m-name" class="input" maxlength="60" value="${esc(d.name)}" placeholder="e.g. Nurofen junior" autocomplete="off"></div>
       <div class="two">
-        <div class="field"><label for="m-unit">Unit</label><select id="m-unit">${S.medUnits.map((u) => `<option ${u === d.unit ? 'selected' : ''}>${esc(u)}</option>`).join('')}</select></div>
+        <div class="field"><label for="m-unit">Unit</label><select id="m-unit" ${m?.used ? 'disabled' : ''}>${S.medUnits.map((u) => `<option ${u === d.unit ? 'selected' : ''}>${esc(u)}</option>`).join('')}</select></div>
         <div class="field"><label for="m-amount">Usual amount <span class="opt">(optional)</span></label><input id="m-amount" class="input" inputmode="decimal" value="${esc(fmtNum(d.default_amount))}"></div>
       </div>
       <div class="two">
         <div class="field"><label for="m-gap">Hours between doses <span class="opt">(optional)</span></label><input id="m-gap" class="input" inputmode="decimal" value="${esc(fmtNum(d.min_interval_hours))}"></div>
         <div class="field"><label for="m-max">Max doses per 24 h <span class="opt">(optional)</span></label><input id="m-max" class="input" inputmode="numeric" value="${esc(d.max_per_24h ?? '')}"></div>
       </div>
-      <p class="hint">Copy these from the package leaflet or your doctor’s instructions. The app only shows reminders based on what you enter here. When you log a dose, the amount is filled in with the last amount given to that child.</p>
+      ${m?.used ? '<p class="hint">This unit is locked to preserve earlier entries. For a different unit, hide this medicine and add another.</p>' : ''}
+      <p class="hint">Copy these from the package leaflet or your doctor’s instructions. Reminders use only the limits you set. Previous amounts are shown as hints. Enter each new amount yourself.</p>
       ${m ? `<label class="check"><input type="checkbox" id="m-hidden" ${d.hidden ? 'checked' : ''}> Hide from the medicine list</label>` : ''}
       <p class="form-error" role="alert" hidden></p>
       <div class="actions">${m ? '<button type="button" class="btn danger" data-action="delete-med">Delete</button>' : ''}
@@ -1039,20 +1199,23 @@ function openPinChange() {
 
 const actions = {
   async reload() { location.reload(); },
+  async refresh(el) {
+    el.disabled = true;
+    el.textContent = 'Syncing…';
+    await refresh();
+  },
   async tab(el) {
     S.view = el.dataset.v; store.set('kh.view', S.view); S.ch.sel = null;
     window.scrollTo(0, 0);
-    render();
-    await refresh();
+    await refresh(true);
   },
   async kid(el) {
     S.kidId = Number(el.dataset.id); store.set('kh.kid', S.kidId); S.ch.sel = null;
     applyKidTheme();
-    render();
-    await refresh();
+    await refresh(true);
   },
-  log(el) { openEntry(Number(el.dataset.id)); },
-  edit(el) { const e = S.entries.get(Number(el.dataset.id)); if (e) openEntry(e.tracker_id, e); },
+  log(el) { return openEntry(Number(el.dataset.id)); },
+  edit(el) { const e = S.entries.get(Number(el.dataset.id)); if (e) return openEntry(e.tracker_id, e); },
   'close-sheet'() { closeSheet(); },
   step(el) { stepNumber(el.dataset.f, Number(el.dataset.dir)); },
   choose(el) {
@@ -1074,20 +1237,22 @@ const actions = {
     const input = $('#f-when');
     input.hidden = draft.whenMode !== 'custom';
     if (draft.whenMode === 'custom' && !draft.entry) input.value = toInputValue(new Date());
+    updateTimeChoice();
+    if (draft.history) updateMedNotice();
   },
   async 'delete-entry'() {
     if (!confirm('Delete this entry? This can’t be undone.')) return;
     try {
-      await api('DELETE', `/api/entries/${draft.entry.id}`);
+      await api('DELETE', `/api/entries/${draft.entry.id}?revision=${encodeURIComponent(draft.entry.revision)}`);
       S.entries.delete(draft.entry.id);
       closeSheet(); toast('Entry deleted');
       await refresh();
     } catch (err) { toast(err.message); }
   },
   'goto-meds'() { closeSheet(); S.view = 'settings'; store.set('kh.view', 'settings'); render(); openMedicine(null); },
-  async 'tl-range'(el) { S.tl.range = el.dataset.v; render(); await refresh(); },
-  async 'tl-tracker'(el) { S.tl.tracker = el.dataset.v ? Number(el.dataset.v) : null; render(); await refresh(); },
-  async 'ch-range'(el) { S.ch.range = el.dataset.v; S.ch.sel = null; render(); await refresh(); },
+  async 'tl-range'(el) { S.tl.range = el.dataset.v; await refresh(true); },
+  async 'tl-tracker'(el) { S.tl.tracker = el.dataset.v ? Number(el.dataset.v) : null; await refresh(true); },
+  async 'ch-range'(el) { S.ch.range = el.dataset.v; S.ch.sel = null; await refresh(true); },
   'chart-sel'(el) {
     const sel = { key: el.dataset.key, kind: el.dataset.kind, i: Number(el.dataset.i) };
     const same = S.ch.sel && S.ch.sel.key === sel.key && S.ch.sel.kind === sel.kind && S.ch.sel.i === sel.i;
@@ -1115,7 +1280,7 @@ const actions = {
     const j = i + Number(el.dataset.dir);
     if (j < 0 || j >= ids.length) return;
     [ids[i], ids[j]] = [ids[j], ids[i]];
-    try { S.trackers = await api('PUT', '/api/trackers-order', { ids }); render(); } catch (err) { toast(err.message); }
+    try { await api('PUT', '/api/trackers-order', { ids }); await refresh(); } catch (err) { toast(err.message); }
   },
   emoji(el) { $('#t-emoji').value = el.dataset.v; },
   'add-field'() {
@@ -1197,6 +1362,10 @@ document.addEventListener('submit', async (ev) => {
 
 document.addEventListener('input', (ev) => {
   const el = ev.target;
+  if (draft && (el.id === 'f-when' || el.id === 'time-fold')) {
+    if (el.id === 'f-when') updateTimeChoice();
+    if (draft.history) updateMedNotice();
+  }
   if (tdraft && el.dataset.fi !== undefined) {
     const f = tdraft.fields[Number(el.dataset.fi)];
     const prop = el.dataset.prop;
@@ -1212,6 +1381,10 @@ document.addEventListener('input', (ev) => {
 });
 document.addEventListener('change', (ev) => {
   const el = ev.target;
+  if (el.id === 'amount-unknown') {
+    if (el.checked) $('#f-dose').value = '';
+    updateMedNotice();
+  }
   if (el.id === 'exp-kid') {
     S.exp.kid = el.value;
     const pdf = $('[data-kind="pdf"]');
@@ -1225,10 +1398,12 @@ document.addEventListener('change', (ev) => {
 });
 document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && sheetOpen()) closeSheet(); });
 
-// Keep "x min ago" fresh and pick up entries the other parent logged.
-setInterval(() => { if (!locked && !sheetOpen() && S.view === 'today' && S.kids.length) render(); }, 60000);
+// Fetch actual changes from the other phone while Today is open.
+setInterval(() => {
+  if (!document.hidden && !locked && !loading && !sheetOpen() && S.view === 'today' && S.kids.length) refresh();
+}, 30000);
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && !locked && !sheetOpen()) refresh();
+  if (!document.hidden && !locked && !sheetOpen() && S.view !== 'settings') refresh();
 });
 
 start();

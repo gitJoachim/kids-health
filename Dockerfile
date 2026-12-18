@@ -6,9 +6,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     APP_TZ=Europe/Berlin \
     PORT=8090
 
-# DejaVu fonts so the PDF report can print any name or note correctly
+# Fonts for European and Devanagari names in PDF reports
 RUN apt-get update \
- && apt-get install -y --no-install-recommends fonts-dejavu-core \
+ && apt-get install -y --no-install-recommends fonts-dejavu-core fonts-noto-core \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /srv

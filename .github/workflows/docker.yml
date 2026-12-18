@@ -33,7 +33,17 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Check record updates and medicine reminders
+        run: |
+          node --check app/static/app.js
+          node --test tests/medicine.test.js
+          docker run --rm -v "$PWD/tests:/tests:ro" kids-health:test sh -ec '
+            python -m pip install --no-cache-dir httpx2==2.18.1
+            python -m unittest discover -s /tests -v
+          '
+
       - name: Smoke test the container
+        id: smoke
         run: |
           set -euo pipefail
           docker run -d --name kh -p 8090:8090 kids-health:test
@@ -41,8 +51,10 @@ jobs:
           echo
           curl -fs localhost:8090/api/status -o status.json && cat status.json && echo
           grep -q '"setup_needed":true' status.json
+          python3 -c 'import json; print("version=" + json.load(open("status.json"))["version"])' >> "$GITHUB_OUTPUT"
           curl -fs localhost:8090/ | grep -q 'Kids Health Log'
           curl -fs -o /dev/null localhost:8090/static/app.js
+          curl -fs -o /dev/null localhost:8090/static/medicine.js
           curl -fs -o /dev/null localhost:8090/static/fonts/atkinson-hyperlegible-next-latin-400-normal.woff2
           J='Content-Type: application/json'
           curl -fs -c jar -H "$J" -d '{"pin":"2468"}' localhost:8090/api/setup
@@ -81,6 +93,7 @@ jobs:
           images: ${{ env.IMAGE }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ steps.smoke.outputs.version }},enable={{is_default_branch}}
             type=semver,pattern={{version}}
             type=sha,format=short
 

@@ -169,5 +169,5 @@ def medicine_row(r):
 def entry_row(r):
     return {
         "id": r["id"], "kid_id": r["kid_id"], "tracker_id": r["tracker_id"], "ts": r["ts"],
-        "data": json.loads(r["data"]), "note": r["note"] or "",
+        "data": json.loads(r["data"]), "note": r["note"] or "", "revision": r["updated_at"],
     }
